@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 )
 
@@ -18,12 +20,20 @@ const (
 	// Talkdesk sends each query at least once every 60 seconds, also when the value
 	// does not change. If we get nothing for longer than this, the connection is dead.
 	streamIdleTimeout = 2 * time.Minute
+
+	// cleanupTimeout bounds the best-effort DELETE /live-subscriptions/{id} call on disconnect/shutdown.
+	cleanupTimeout = 3 * time.Second
+
+	// maxLoggedErrorBytes truncates server-side SSE error frames before logging.
+	maxLoggedErrorBytes = 1024
 )
 
 // StreamHandler receives what happens on the stream. The metrics package implements it.
 type StreamHandler interface {
 	HandleEvent(streamEvent *StreamEvent)
-	HandleConnectionChange(connected bool)
+	HandleConnectionChange(subscriptionIndex int, connected bool)
+	HandleReconnect(subscriptionIndex int)
+	HandleStreamError(subscriptionIndex int, streamEvent *StreamEvent)
 }
 
 func (client *Client) ConnectStream(ctx context.Context, subscription *LiveSubscription) (io.ReadCloser, error) {
@@ -50,28 +60,63 @@ func (client *Client) ConnectStream(ctx context.Context, subscription *LiveSubsc
 	if response.StatusCode != http.StatusOK {
 		defer response.Body.Close()
 
-		return nil, fmt.Errorf(
-			"subscription stream returned HTTP status %s: %s",
-			response.Status,
-			readErrorBody(response),
-		)
+		return nil, &APIError{
+			Operation:  "subscription stream",
+			StatusCode: response.StatusCode,
+			Status:     response.Status,
+			Body:       readErrorBody(response),
+		}
 	}
 
 	return response.Body, nil
 }
 
-// RunStream keeps the exporter connected to Talkdesk Live until ctx is cancelled.
-// When the stream stops, it waits, then connects again. The wait doubles after each
-// failure (1s, 2s, 4s ... 30s), so we do not flood Talkdesk with requests.
+// RunStreams splits liveQueries into batches of at most MaxQueriesPerSubscription (16)
+// and runs one SSE stream goroutine per batch until ctx is cancelled.
+func (client *Client) RunStreams(
+	ctx context.Context,
+	liveQueries []ResolvedQuery,
+	handler StreamHandler,
+) error {
+	batches := ChunkQueries(liveQueries, MaxQueriesPerSubscription)
+	if len(batches) == 0 {
+		return fmt.Errorf("no live queries to stream")
+	}
+	if len(batches) == 1 {
+		return client.RunStream(ctx, 0, batches[0], handler)
+	}
+
+	var wg sync.WaitGroup
+	for idx, batch := range batches {
+		wg.Add(1)
+		go func(subIdx int, queries []ResolvedQuery) {
+			defer wg.Done()
+			_ = client.RunStream(ctx, subIdx, queries, handler)
+		}(idx, batch)
+	}
+
+	wg.Wait()
+	return ctx.Err()
+}
+
+// RunStream keeps one subscription stream connected to Talkdesk Live until ctx is cancelled.
+// When the stream stops, it waits with exponential backoff + jitter (1s..30s) before reconnecting.
 func (client *Client) RunStream(
 	ctx context.Context,
-	liveQueries []LiveQuery,
+	subscriptionIndex int,
+	liveQueries []ResolvedQuery,
 	handler StreamHandler,
 ) error {
 	retryDelay := initialRetryDelay
+	attempt := 0
 
 	for {
-		receivedEvents, err := client.streamOnce(ctx, liveQueries, handler)
+		if attempt > 0 {
+			handler.HandleReconnect(subscriptionIndex)
+		}
+		attempt++
+
+		receivedEvents, err := client.streamOnce(ctx, subscriptionIndex, liveQueries, handler)
 
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -82,9 +127,16 @@ func (client *Client) RunStream(
 			retryDelay = initialRetryDelay
 		}
 
-		log.Printf("Talkdesk Live stream stopped, reconnecting in %s: %v", retryDelay, err)
+		wait := jitterDelay(retryDelay)
 
-		err = waitForRetry(ctx, retryDelay)
+		log.Printf(
+			"Talkdesk Live stream %d stopped, reconnecting in %s: %v",
+			subscriptionIndex,
+			wait.Round(time.Millisecond),
+			err,
+		)
+
+		err = waitForRetry(ctx, wait)
 		if err != nil {
 			return err
 		}
@@ -94,13 +146,14 @@ func (client *Client) RunStream(
 }
 
 // streamOnce creates a new subscription, connects to its stream and reads events
-// until the stream stops. It returns true if at least one event arrived.
+// until the stream stops. It returns true if at least one result event arrived.
 //
 // We create a new subscription for each connection. The stream URL contains a token
 // that can expire, and a new subscription always gives us a new token.
 func (client *Client) streamOnce(
 	ctx context.Context,
-	liveQueries []LiveQuery,
+	subscriptionIndex int,
+	liveQueries []ResolvedQuery,
 	handler StreamHandler,
 ) (bool, error) {
 	receivedEvents := false
@@ -110,7 +163,20 @@ func (client *Client) streamOnce(
 		return receivedEvents, err
 	}
 
-	log.Printf("Created Talkdesk Live subscription: id=%s", subscription.ID)
+	log.Printf(
+		"Created Talkdesk Live subscription %d: id=%s queries=%d",
+		subscriptionIndex,
+		subscription.ID,
+		len(liveQueries),
+	)
+
+	defer func(subID string) {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+		defer cancel()
+		if delErr := client.DeleteSubscription(cleanupCtx, subID); delErr != nil {
+			log.Printf("Cleanup Talkdesk Live subscription %s: %v", subID, delErr)
+		}
+	}(subscription.ID)
 
 	// If no event arrives before the idle timer fires, the timer cancels streamCtx.
 	// This closes the connection and makes streamReader.Next() return an error.
@@ -127,8 +193,8 @@ func (client *Client) streamOnce(
 
 	defer stream.Close()
 
-	handler.HandleConnectionChange(true)
-	defer handler.HandleConnectionChange(false)
+	handler.HandleConnectionChange(subscriptionIndex, true)
+	defer handler.HandleConnectionChange(subscriptionIndex, false)
 
 	streamReader := NewStreamReader(stream)
 
@@ -136,7 +202,7 @@ func (client *Client) streamOnce(
 		streamEvent, err := streamReader.Next()
 
 		if errors.Is(err, ErrInvalidEventData) {
-			log.Printf("Skipped Talkdesk Live event: %v", err)
+			log.Printf("Skipped Talkdesk Live event on stream %d: %v", subscriptionIndex, err)
 
 			continue
 		}
@@ -150,10 +216,35 @@ func (client *Client) streamOnce(
 		}
 
 		idleTimer.Reset(streamIdleTimeout)
-		receivedEvents = true
 
-		handler.HandleEvent(streamEvent)
+		switch streamEvent.Type {
+		case "ping", "heartbeat":
+			continue
+		case "error":
+			log.Printf("Talkdesk Live stream %d error event: %s", subscriptionIndex, truncateForLog(streamEvent.RawData, maxLoggedErrorBytes))
+			handler.HandleStreamError(subscriptionIndex, streamEvent)
+			continue
+		default:
+			receivedEvents = true
+			handler.HandleEvent(streamEvent)
+		}
 	}
+}
+
+// jitterDelay applies +/-20% jitter so multiple subscriptions do not retry in lockstep.
+func jitterDelay(base time.Duration) time.Duration {
+	if base <= 0 {
+		return base
+	}
+	factor := 0.8 + rand.Float64()*0.4
+	return time.Duration(float64(base) * factor)
+}
+
+func truncateForLog(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	return s[:maxBytes] + "...(truncated)"
 }
 
 // removeURLFromError removes the request URL from an HTTP client error.

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"log"
 	"log/slog"
@@ -12,7 +13,6 @@ import (
 	"syscall"
 	"time"
 
-	"flag"
 	"github.com/tdotmich/talkdesk_exporter/internal/config"
 	"github.com/tdotmich/talkdesk_exporter/internal/metrics"
 	"github.com/tdotmich/talkdesk_exporter/internal/talkdesk"
@@ -81,54 +81,36 @@ func main() {
 
 	log.Printf("Starting talkdesk_exporter %s", version)
 	log.Printf("Talkdesk API URL: %s", cfg.Talkdesk.BaseAPIURL)
+	log.Printf("Talkdesk Token URL: %s", cfg.Talkdesk.TokenURL)
 	log.Printf("Exporter listening address: %s", listenAddress)
 
-	talkdeskClient := talkdesk.NewClient(
-		ctx,
-		cfg.Talkdesk.TokenURL,
-		cfg.Talkdesk.ClientID,
-		cfg.Talkdesk.ClientSecret,
-		cfg.Talkdesk.BaseAPIURL,
-	)
-
-	// Step 1: get all the queries on the account.
-	liveQueries, err := talkdeskClient.ListQueries(ctx)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	log.Printf("Retrieved %d Talkdesk Live queries", liveQueries.Count)
-
-	for _, liveQuery := range liveQueries.Embedded.Queries {
-		log.Printf("Live query: name=%s, id=%s", liveQuery.Name, liveQuery.ID)
-	}
-
-	// Step 2: find the IDs of the queries in the config file.
-	resolvedQueries, err := talkdesk.ResolveLiveQueries(
-		liveQueries,
-		cfg.Talkdesk.LiveQueries,
-	)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	for _, liveQuery := range resolvedQueries {
-		log.Printf(
-			"Selected Live query: name=%s id=%s",
-			liveQuery.Name,
-			liveQuery.ID,
-		)
-	}
-
-	// Step 3: start the /metrics server.
-	// We use our own registry, so /metrics shows only the metrics we register here.
+	// Step 1: start the /metrics server first so Prometheus/OTel can scrape immediately
+	// and alert on talkdesk_live_stream_connected == 0 even if Talkdesk is temporarily unreachable at startup.
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
 
-	exporterMetrics := metrics.New(registry, cfg.Talkdesk.LiveQueries)
+	metricConfigs := make([]metrics.QueryConfig, 0, len(cfg.Talkdesk.LiveQueries))
+	querySpecs := make([]talkdesk.QuerySpec, 0, len(cfg.Talkdesk.LiveQueries))
+	for _, q := range cfg.Talkdesk.LiveQueries {
+		metricConfigs = append(metricConfigs, metrics.QueryConfig{
+			Alias:      q.Alias,
+			GroupLabel: q.GroupLabel,
+			Type:       q.Type,
+		})
+		querySpecs = append(querySpecs, talkdesk.QuerySpec{
+			Query:      q.Query,
+			Alias:      q.Alias,
+			Params:     q.Params,
+			Filters:    q.Filters,
+			GroupLabel: q.GroupLabel,
+			Type:       q.Type,
+		})
+	}
+
+	exporterMetrics := metrics.New(registry, metricConfigs)
 
 	landingPage, err := web.NewLandingPage(web.LandingConfig{
 		Name:        "Talkdesk Exporter",
@@ -166,22 +148,64 @@ func main() {
 		}
 	}()
 
-	// Step 4: subscribe to the queries and update the metrics from the stream.
-	// RunStream only returns when ctx is cancelled.
-	err = talkdeskClient.RunStream(ctx, resolvedQueries, exporterMetrics)
+	talkdeskClient := talkdesk.NewClient(
+		cfg.Talkdesk.TokenURL,
+		cfg.Talkdesk.ClientID,
+		cfg.Talkdesk.ClientSecret,
+		cfg.Talkdesk.BaseAPIURL,
+	)
+
+	// Step 2: discover queries on the account, retrying transient network/5xx errors
+	// while failing fast on permanent auth/configuration errors (including OAuth2 4xx).
+	liveQueries, err := talkdeskClient.ListQueriesWithRetry(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Fatal(err)
+		}
+		shutdownServer(server)
+		return
+	}
+
+	log.Printf("Retrieved %d Talkdesk Live queries", liveQueries.Count)
+
+	for _, liveQuery := range liveQueries.Embedded.Queries {
+		log.Printf("Live query: name=%s, id=%s", liveQuery.Name, liveQuery.ID)
+	}
+
+	// Step 3: resolve the configured query names to IDs.
+	resolvedQueries, err := talkdesk.ResolveLiveQueries(liveQueries, querySpecs)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	for _, liveQuery := range resolvedQueries {
+		log.Printf(
+			"Selected Live query: alias=%s name=%s id=%s group_label=%q type=%q",
+			liveQuery.Alias,
+			liveQuery.Name,
+			liveQuery.ID,
+			liveQuery.GroupLabel,
+			liveQuery.Type,
+		)
+	}
+
+	// Step 4: subscribe to the queries (chunked into <=16 per subscription) and update metrics.
+	err = talkdeskClient.RunStreams(ctx, resolvedQueries, exporterMetrics)
 
 	if err != nil && ctx.Err() == nil {
 		log.Fatal(err)
 	}
 
+	shutdownServer(server)
+}
+
+func shutdownServer(server *http.Server) {
 	log.Printf("Shutting down")
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	err = server.Shutdown(shutdownCtx)
-	if err != nil {
+	if err := server.Shutdown(shutdownCtx); err != nil {
 		log.Printf("shut down metrics server: %v", err)
 	}
-
 }

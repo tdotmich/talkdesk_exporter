@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 )
 
 type CreateSubscriptionRequest struct {
@@ -16,10 +17,11 @@ type SubscriptionQuery struct {
 	ID       string               `json:"id"`
 	Metadata SubscriptionMetadata `json:"metadata"`
 	Params   map[string]any       `json:"params"`
+	Filters  []map[string]any     `json:"filters,omitempty"`
 }
 
 // SubscriptionMetadata is returned to us in every stream event for the query.
-// We put the query name here, so each event tells us which query it belongs to.
+// We put the query alias here, so each event tells us which configured query it belongs to.
 type SubscriptionMetadata struct {
 	Name string `json:"name"`
 }
@@ -38,8 +40,8 @@ type SubscriptionLink struct {
 	Href string `json:"href"`
 }
 
-// Executes after ResolveLiveQueries
-func (client *Client) CreateSubscription(ctx context.Context, resolvedQueries []LiveQuery) (*LiveSubscription, error) {
+// CreateSubscription subscribes to a batch of up to 16 resolved Live queries.
+func (client *Client) CreateSubscription(ctx context.Context, resolvedQueries []ResolvedQuery) (*LiveSubscription, error) {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 
@@ -48,12 +50,23 @@ func (client *Client) CreateSubscription(ctx context.Context, resolvedQueries []
 	}
 
 	for _, resolvedQuery := range resolvedQueries {
+		alias := resolvedQuery.Alias
+		if alias == "" {
+			alias = resolvedQuery.Name
+		}
+
+		params := resolvedQuery.Params
+		if params == nil {
+			params = map[string]any{}
+		}
+
 		subscriptionRequest.Queries = append(subscriptionRequest.Queries, SubscriptionQuery{
 			ID: resolvedQuery.ID,
 			Metadata: SubscriptionMetadata{
-				Name: resolvedQuery.Name,
+				Name: alias,
 			},
-			Params: map[string]any{},
+			Params:  params,
+			Filters: resolvedQuery.Filters,
 		})
 	}
 
@@ -80,11 +93,12 @@ func (client *Client) CreateSubscription(ctx context.Context, resolvedQueries []
 
 	// The Talkdesk docs say 200. We also accept 201, the usual status for "created".
 	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusCreated {
-		return nil, fmt.Errorf(
-			"create subscription returned HTTP status %s: %s",
-			response.Status,
-			readErrorBody(response),
-		)
+		return nil, &APIError{
+			Operation:  "create subscription",
+			StatusCode: response.StatusCode,
+			Status:     response.Status,
+			Body:       readErrorBody(response),
+		}
 	}
 
 	var subscription LiveSubscription
@@ -97,4 +111,41 @@ func (client *Client) CreateSubscription(ctx context.Context, resolvedQueries []
 	}
 
 	return &subscription, nil
+}
+
+// DeleteSubscription sends a best-effort DELETE for a subscription when disconnecting
+// or shutting down so abandoned subscriptions do not linger on the Talkdesk account.
+func (client *Client) DeleteSubscription(ctx context.Context, subscriptionID string) error {
+	if subscriptionID == "" {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+
+	requestURL := fmt.Sprintf("%s/live-subscriptions/%s", client.baseAPIURL, url.PathEscape(subscriptionID))
+
+	request, err := http.NewRequestWithContext(ctx, http.MethodDelete, requestURL, nil)
+	if err != nil {
+		return fmt.Errorf("create delete subscription request: %w", err)
+	}
+
+	response, err := client.httpClient.Do(request)
+	if err != nil {
+		return fmt.Errorf("delete subscription: %w", err)
+	}
+	defer response.Body.Close()
+
+	switch response.StatusCode {
+	case http.StatusOK, http.StatusAccepted, http.StatusNoContent, http.StatusNotFound, http.StatusMethodNotAllowed:
+		// 404/405 are treated as non-fatal cleanup outcomes (already expired or unsupported on endpoint).
+		return nil
+	default:
+		return &APIError{
+			Operation:  "delete subscription",
+			StatusCode: response.StatusCode,
+			Status:     response.Status,
+			Body:       readErrorBody(response),
+		}
+	}
 }

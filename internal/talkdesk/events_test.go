@@ -8,15 +8,27 @@ import (
 )
 
 // This is the event format from the Talkdesk stream documentation.
-const exampleStream = "event:result\n" +
+const exampleStream = ": keepalive comment\n\n" +
+	"event:ping\ndata:ping\n\n" +
+	"event:result\n" +
 	`data:{"metadata":{"name":"total_arrived_contacts","timestamp":"2020-11-13T18:17:43.091587Z"},"result":[{"_value":7}]}` + "\n" +
 	"\n" +
+	"event:error\n" +
+	`data:{"code":"123","message":"query failed"}` + "\n\n" +
 	"event:result\r\n" +
 	`data:{"metadata":{"name":"abandon_rate","timestamp":"2020-11-13T18:17:48Z"},"result":[{"_value":"0.25"}]}` + "\r\n" +
 	"\r\n"
 
 func TestStreamReaderNext(t *testing.T) {
 	streamReader := NewStreamReader(strings.NewReader(exampleStream))
+
+	pingEvent, err := streamReader.Next()
+	if err != nil {
+		t.Fatalf("Next(ping) returned unexpected error: %v", err)
+	}
+	if pingEvent.Type != "ping" {
+		t.Errorf("expected event type %q, got %q", "ping", pingEvent.Type)
+	}
 
 	firstEvent, err := streamReader.Next()
 	if err != nil {
@@ -28,20 +40,23 @@ func TestStreamReaderNext(t *testing.T) {
 	}
 
 	if firstEvent.Data.Metadata.Name != "total_arrived_contacts" {
-		t.Errorf(
-			"expected metadata name %q, got %q",
-			"total_arrived_contacts",
-			firstEvent.Data.Metadata.Name,
-		)
+		t.Errorf("expected metadata name %q, got %q", "total_arrived_contacts", firstEvent.Data.Metadata.Name)
 	}
 
 	value, err := firstEvent.Data.Value()
 	if err != nil {
 		t.Fatalf("Value returned an unexpected error: %v", err)
 	}
-
 	if value != 7 {
 		t.Errorf("expected value 7, got %v", value)
+	}
+
+	errEvent, err := streamReader.Next()
+	if err != nil {
+		t.Fatalf("Next(error event) returned unexpected error: %v", err)
+	}
+	if errEvent.Type != "error" || !strings.Contains(errEvent.RawData, "query failed") {
+		t.Errorf("unexpected error event: %+v", errEvent)
 	}
 
 	secondEvent, err := streamReader.Next()
@@ -54,7 +69,6 @@ func TestStreamReaderNext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Value returned an unexpected error: %v", err)
 	}
-
 	if value != 0.25 {
 		t.Errorf("expected value 0.25, got %v", value)
 	}
@@ -77,21 +91,38 @@ func TestStreamReaderInvalidData(t *testing.T) {
 }
 
 func TestStreamEventDataValueErrors(t *testing.T) {
-	testCases := map[string]string{
-		"empty list":    `[]`,
-		"two rows":      `[{"_value":1},{"_value":2}]`,
-		"null value":    `[{"_value":null}]`,
-		"missing value": `[{"name":"agent"}]`,
-		"not a list":    `"text"`,
+	noValueCases := []string{`[]`, `[{"_value":null}]`, `[{"_value":""}]`}
+	for _, result := range noValueCases {
+		_, err := (StreamEventData{Result: []byte(result)}).Value()
+		if !errors.Is(err, ErrNoValue) {
+			t.Errorf("result %s: expected ErrNoValue, got %v", result, err)
+		}
 	}
 
-	for testName, result := range testCases {
-		eventData := StreamEventData{Result: []byte(result)}
+	_, err := (StreamEventData{Result: []byte(`[{"_value":1},{"_value":2}]`)}).Value()
+	if !errors.Is(err, ErrMultiRow) {
+		t.Errorf("expected ErrMultiRow for two rows, got %v", err)
+	}
 
-		_, err := eventData.Value()
-		if err == nil {
-			t.Errorf("%s: expected an error for result %s", testName, result)
+	for _, result := range []string{`[{"name":"agent"}]`, `"text"`} {
+		if _, err := (StreamEventData{Result: []byte(result)}).Value(); err == nil {
+			t.Errorf("expected error for result %s", result)
 		}
+	}
+}
+
+func TestStreamEventDataGroupedValues(t *testing.T) {
+	eventData := StreamEventData{
+		Result: []byte(`[{"ring_group":"sales","_value":4},{"ring_group":"support","_value":"2.5"},{"ring_group":"","_value":1}]`),
+	}
+
+	got, err := eventData.GroupedValues("ring_group")
+	if err != nil {
+		t.Fatalf("GroupedValues returned unexpected error: %v", err)
+	}
+
+	if len(got) != 2 || got["sales"] != 4 || got["support"] != 2.5 {
+		t.Errorf("unexpected grouped values: %+v", got)
 	}
 }
 

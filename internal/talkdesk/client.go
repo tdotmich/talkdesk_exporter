@@ -2,13 +2,15 @@ package talkdesk
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"time"
 
-	"encoding/json"
-
+	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/clientcredentials"
 )
 
@@ -24,15 +26,53 @@ const (
 	maxQueryPages = 100
 )
 
+// APIError represents an HTTP error response returned by Talkdesk.
+type APIError struct {
+	Operation  string
+	StatusCode int
+	Status     string
+	Body       string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("%s returned HTTP status %s: %s", e.Operation, e.Status, e.Body)
+}
+
+// IsPermanent reports whether retrying the exact same request will not succeed
+// (for example bad credentials, missing scope, or invalid request payload).
+func (e *APIError) IsPermanent() bool {
+	return isPermanentStatus(e.StatusCode)
+}
+
+// IsPermanentError reports whether err is a non-retryable Talkdesk API or OAuth2
+// client error (such as invalid client_id/client_secret or missing scopes).
+func IsPermanentError(err error) bool {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.IsPermanent()
+	}
+
+	var retrieveErr *oauth2.RetrieveError
+	if errors.As(err, &retrieveErr) && retrieveErr.Response != nil {
+		return isPermanentStatus(retrieveErr.Response.StatusCode)
+	}
+
+	return false
+}
+
+func isPermanentStatus(statusCode int) bool {
+	return statusCode >= 400 && statusCode < 500 && statusCode != http.StatusTooManyRequests && statusCode != http.StatusRequestTimeout
+}
+
 type Client struct {
 	httpClient *http.Client
 	baseAPIURL string
 }
 
 // NewClient returns a client that gets OAuth2 tokens with the client credentials grant.
-// The oauth2 package adds the token to each request and gets a new token before the old one expires.
+// The oauth2 token source uses context.Background() so best-effort shutdown cleanup
+// requests (which supply their own bounded context) still succeed if a token refreshes.
 func NewClient(
-	ctx context.Context,
 	tokenURL string,
 	clientID string,
 	clientSecret string,
@@ -50,7 +90,10 @@ func NewClient(
 		},
 	}
 
-	httpClient := oauthConfig.Client(ctx)
+	// Bound OAuth2 token requests with requestTimeout while keeping the token source independent
+	// of the signal context so best-effort shutdown DELETE calls can still refresh if needed.
+	tokenCtx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{Timeout: requestTimeout})
+	httpClient := oauthConfig.Client(tokenCtx)
 
 	return &Client{
 		httpClient: httpClient,
@@ -58,7 +101,45 @@ func NewClient(
 	}
 }
 
-// ListQueries returns all the Live queries on the account. It reads each page until a page is not full.
+// ListQueriesWithRetry lists Talkdesk Live queries, retrying transient network/5xx/429
+// failures with exponential backoff while failing fast on permanent 4xx/OAuth errors.
+func (client *Client) ListQueriesWithRetry(ctx context.Context) (*LiveQueriesResponse, error) {
+	return client.listQueriesWithRetry(ctx, initialRetryDelay, maxRetryDelay)
+}
+
+func (client *Client) listQueriesWithRetry(
+	ctx context.Context,
+	initialDelay time.Duration,
+	maxDelay time.Duration,
+) (*LiveQueriesResponse, error) {
+	retryDelay := initialDelay
+
+	for {
+		liveQueries, err := client.ListQueries(ctx)
+		if err == nil {
+			return liveQueries, nil
+		}
+
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+
+		if IsPermanentError(err) {
+			return nil, err
+		}
+
+		log.Printf("Could not list Talkdesk Live queries, retrying in %s: %v", retryDelay, err)
+
+		if err := waitForRetry(ctx, jitterDelay(retryDelay)); err != nil {
+			return nil, err
+		}
+
+		retryDelay = min(retryDelay*2, maxDelay)
+	}
+}
+
+// ListQueries returns all the Live queries on the account. It reads each page until a page is not full
+// or the reported total has been reached.
 func (client *Client) ListQueries(ctx context.Context) (*LiveQueriesResponse, error) {
 	allQueries := &LiveQueriesResponse{}
 
@@ -71,6 +152,10 @@ func (client *Client) ListQueries(ctx context.Context) (*LiveQueriesResponse, er
 		allQueries.Embedded.Queries = append(allQueries.Embedded.Queries, queriesPage.Embedded.Queries...)
 
 		if len(queriesPage.Embedded.Queries) < queriesPerPage {
+			break
+		}
+
+		if queriesPage.Total > 0 && len(allQueries.Embedded.Queries) >= queriesPage.Total {
 			break
 		}
 	}
@@ -111,11 +196,12 @@ func (client *Client) listQueriesPage(ctx context.Context, page int) (*LiveQueri
 	defer response.Body.Close()
 
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf(
-			"list live queries returned HTTP status %s: %s",
-			response.Status,
-			readErrorBody(response),
-		)
+		return nil, &APIError{
+			Operation:  "list live queries",
+			StatusCode: response.StatusCode,
+			Status:     response.Status,
+			Body:       readErrorBody(response),
+		}
 	}
 
 	var liveQueries LiveQueriesResponse

@@ -63,35 +63,54 @@ func TestListQueriesHTTPError(t *testing.T) {
 	}
 }
 
-func TestCreateSubscription(t *testing.T) {
+func TestCreateAndDeleteSubscription(t *testing.T) {
+	deleted := false
+
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if request.Method != http.MethodPost || request.URL.Path != "/live-subscriptions" {
+		switch {
+		case request.Method == http.MethodPost && request.URL.Path == "/live-subscriptions":
+			var subscriptionRequest CreateSubscriptionRequest
+
+			err := json.NewDecoder(request.Body).Decode(&subscriptionRequest)
+			if err != nil {
+				t.Errorf("decode request body: %v", err)
+			}
+
+			if len(subscriptionRequest.Queries) != 1 ||
+				subscriptionRequest.Queries[0].ID != "query-001" ||
+				subscriptionRequest.Queries[0].Metadata.Name != "support_arrived" ||
+				subscriptionRequest.Queries[0].Params["timespan"] != "today" ||
+				len(subscriptionRequest.Queries[0].Filters) != 1 {
+				t.Errorf("unexpected request body: %+v", subscriptionRequest)
+			}
+
+			_, _ = writer.Write([]byte(`{
+				"id": "sub-001",
+				"_links": {"stream": {"href": "https://example.com/live-subscriptions/sub-001/stream?token=abc"}}
+			}`))
+
+		case request.Method == http.MethodDelete && request.URL.Path == "/live-subscriptions/sub-001":
+			deleted = true
+			writer.WriteHeader(http.StatusNoContent)
+
+		default:
 			t.Errorf("unexpected request %s %s", request.Method, request.URL.Path)
+			http.NotFound(writer, request)
 		}
-
-		var subscriptionRequest CreateSubscriptionRequest
-
-		err := json.NewDecoder(request.Body).Decode(&subscriptionRequest)
-		if err != nil {
-			t.Errorf("decode request body: %v", err)
-		}
-
-		if len(subscriptionRequest.Queries) != 1 ||
-			subscriptionRequest.Queries[0].ID != "query-001" ||
-			subscriptionRequest.Queries[0].Metadata.Name != "total_arrived_contacts" {
-			t.Errorf("unexpected request body: %+v", subscriptionRequest)
-		}
-
-		_, _ = writer.Write([]byte(`{
-			"id": "sub-001",
-			"_links": {"stream": {"href": "https://example.com/live-subscriptions/sub-001/stream?token=abc"}}
-		}`))
 	}))
 	defer server.Close()
 
-	subscription, err := newTestClient(server).CreateSubscription(
+	client := newTestClient(server)
+
+	subscription, err := client.CreateSubscription(
 		context.Background(),
-		[]LiveQuery{{ID: "query-001", Name: "total_arrived_contacts"}},
+		[]ResolvedQuery{{
+			ID:      "query-001",
+			Name:    "total_arrived_contacts",
+			Alias:   "support_arrived",
+			Params:  map[string]any{"timespan": "today"},
+			Filters: []map[string]any{{"name": "ring_groups", "operator": "in", "values": []string{"support"}}},
+		}},
 	)
 	if err != nil {
 		t.Fatalf("CreateSubscription returned an unexpected error: %v", err)
@@ -103,5 +122,12 @@ func TestCreateSubscription(t *testing.T) {
 
 	if subscription.Links.Stream.Href == "" {
 		t.Error("expected a stream URL")
+	}
+
+	if err := client.DeleteSubscription(context.Background(), subscription.ID); err != nil {
+		t.Fatalf("DeleteSubscription returned an unexpected error: %v", err)
+	}
+	if !deleted {
+		t.Error("expected DELETE /live-subscriptions/sub-001 to be called")
 	}
 }
