@@ -1,8 +1,24 @@
 talkdesk:
   account_name: my-account
-  api_base_url: https://api.talkdeskapp.co.uk
-  # Optional. The default is https://<account_name>.talkdeskid.com/oauth/token.
-  # Set this if your Talkdesk region uses a different token address.
-  # token_url: https://my-account.talkdeskid.com/oauth/token
+  region: uk # us, eu, ca or uk (sets api_base_url and token_url automatically)
+  # Or specify URLs explicitly:
+  # api_base_url: https://api.talkdeskapp.co.uk
+  # token_url: https://my-account.talkdeskid.co.uk/oauth/token
   live_queries:
+    # Simple string form (single-number gauge or list row count):
     - total_arrived_contacts
+
+    # Structured form: params, filters, aliases, monotonic daily counters, or grouped queries:
+    # - query: total_abandoned_contacts
+    #   alias: support_abandoned_contacts
+    #   type: counter
+    #   params:
+    #     timespan: today
+    #     timezone: Europe/London
+    #   filters:
+    #     - name: ring_groups
+    #       operator: in
+    #       values: ["support"]
+    #
+    # - query: contacts_in_queue_by_ring_group
+    #   group_label: ring_group

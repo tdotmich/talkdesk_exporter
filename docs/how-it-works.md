@@ -7,68 +7,45 @@ Talkdesk Live is **push**. Talkdesk sends new values on an open HTTP connection
 scrape interval. The exporter connects the two:
 
 ```
-                 1. GET  /live-queries          (find query IDs by name)
-                 2. POST /live-subscriptions    (subscribe to the IDs)
- Talkdesk  <---- 3. GET  <stream URL>           (SSE stream stays open)
+                 1. GET    /live-queries              (find query IDs by name, retries transient errors)
+                 2. POST   /live-subscriptions        (1 subscription per batch of <=16 queries)
+ Talkdesk  <---- 3. GET    <stream URL>               (SSE stream stays open, handles ping/error/result)
+                 4. DELETE /live-subscriptions/{id}   (best-effort cleanup on disconnect/shutdown)
     |
     |  event:result
-    |  data:{"metadata":{"name":"total_arrived_contacts",...},"result":[{"_value":12}]}
+    |  data:{"metadata":{"name":"<alias>",...},"result":[{"_value":12}]}
     v
- Exporter  ----> keeps the newest value of each query in a gauge
+ Exporter  ----> keeps newest gauges/grouped gauges/monotonic counters in memory
     ^
     |  GET /metrics (every scrape)
- Prometheus
+ Prometheus / OTel Collector
 ```
 
-A scrape never calls the Talkdesk API. It only reads the gauges in memory. This keeps
-scrapes fast, and the Talkdesk API rate limits do not depend on the scrape interval.
+A scrape never calls the Talkdesk API. It only reads the in-memory Prometheus registry.
 
 ## Code layout
 
 | File | What it does |
 |---|---|
-| `cmd/talkdesk_exporter/main.go` | Start-up. Reads flags and config, finds the queries, starts the `/metrics` server, then runs the stream. |
-| `internal/config/config.go` | Reads the YAML file and the two secrets from environment variables. Checks the values. |
-| `internal/talkdesk/client.go` | The HTTP client. OAuth2 (client credentials) and the list of queries, with paging. |
-| `internal/talkdesk/queries.go` | Finds the ID of each query name in the config. Stops on an unknown or duplicate name. |
-| `internal/talkdesk/subscriptions.go` | Creates a Live subscription for the queries. |
-| `internal/talkdesk/stream.go` | Connects to the stream, and connects again when it stops (with a wait that doubles). |
-| `internal/talkdesk/events.go` | Reads SSE events from the stream and gets the number out of each result. |
-| `internal/metrics/metrics.go` | The Prometheus metrics. Updates the gauges from each event. |
+| `cmd/talkdesk_exporter/main.go` | Start-up. Starts `/metrics` first, resolves queries (retrying transient errors), runs subscription streams, handles graceful shutdown. |
+| `internal/config/config.go` | Reads YAML (plain strings or structured query entries with `alias`, `params`, `filters`, `group_label`, `type`), derives regional `token_url`, reads secrets from env vars. |
+| `internal/talkdesk/client.go` | OAuth2 client credentials HTTP client, paginated `ListQueries`, and `APIError` classification (permanent vs transient). |
+| `internal/talkdesk/queries.go` | Resolves configured queries to Talkdesk IDs (allowing duplicate queries with distinct aliases) and chunks batches of <=16 queries. |
+| `internal/talkdesk/subscriptions.go` | Creates subscriptions with `params`/`filters`/`metadata.name` and issues best-effort `DELETE` cleanup. |
+| `internal/talkdesk/stream.go` | Manages concurrent SSE streams, exponential backoff, idle timeouts, `ping`/`error` handling, and token redaction in logs. |
+| `internal/talkdesk/events.go` | Parses SSE frames, scalar values, row counts, and opt-in grouped values. |
+| `internal/metrics/metrics.go` | Thread-safe Prometheus metrics: gauges, stale-value cleanup, grouped gauges with pruning, midnight-reset-aware monotonic counters, and stream health. |
 
-## Design decisions
+## Key design decisions
 
-- **Gauges, not a custom collector.** Talkdesk pushes values to us, so we store each value
-  when it arrives. A custom collector is for exporters that call an API at scrape time.
-- **Own registry.** `prometheus.NewRegistry()` shows only the metrics we register.
-  The default global registry can contain metrics from other packages.
-- **List queries give a row count, not rows.** A list of contacts can contain phone numbers
-  and names. Putting these in labels would store personal data in Prometheus and make a new
-  series for each contact. The number of rows (for example "contacts live now") is safe and useful.
-- **Only configured query names become series.** Unexpected data from the stream cannot
-  add new label values, so the number of series stays fixed.
-- **New subscription for each connection.** The stream URL has a token in it, and the token
-  can expire. A new subscription always gives a new token, so a reconnect always works.
-- **Wait that doubles (exponential backoff).** After a failure we wait 1s, then 2s, 4s,
-  up to 30s. This stops us from flooding Talkdesk when it is down. After a good connection
-  the wait goes back to 1s.
-- **Idle timeout.** A network connection can die with no error. Talkdesk sends data at least
-  every 60 seconds. If nothing arrives for 2 minutes, we close the connection and connect again.
-- **One bad event does not stop the stream.** A bad event is logged, counted and skipped.
-- **Secrets in environment variables.** They do not go into a file or into Git. The config
-  decoder rejects unknown fields, so a secret in the file is an error.
-- **No secrets in logs.** Go puts the request URL in HTTP errors. The stream URL contains
-  a token, so `removeURLFromError` removes the URL before the error is logged.
-- **`StreamHandler` interface.** The `talkdesk` package does not know about Prometheus.
-  It sends events to any type with `HandleEvent` and `HandleConnectionChange`. This keeps
-  the packages separate and lets the tests use a fake handler.
-- **Exporter toolkit for the web server.** It is the standard Prometheus web server. It gives
-  TLS and basic auth through `-web.config.file`, the same as `node_exporter`.
-- **Graceful shutdown.** Ctrl+C or SIGTERM cancels the context. The stream stops, and the
-  HTTP server finishes open requests before it closes.
+- **Start `/metrics` before Talkdesk discovery.** If Talkdesk has an outage when the container starts, `/metrics` immediately reports `talkdesk_live_stream_connected 0` while retrying transient failures, instead of crash-looping silently. Permanent errors (bad config, unknown query, HTTP 401/403) still fail fast.
+- **Automatic >16 query chunking.** Talkdesk limits a single subscription to 16 queries. The exporter chunks larger configs into multiple concurrent SSE subscriptions automatically.
+- **Monotonic counters for daily resetting totals.** Setting `type: counter` on daily cumulative queries (like `total_arrived_contacts`) tracks deltas into `talkdesk_live_query_counter_total`, ignoring small intra-day dips while handling midnight resets without negative `delta()` spikes and mapping cleanly to OTel monotonic `Sum`.
+- **Stale scalar value cleanup.** If a single-value query transitions to `[]`, `null`, or a non-numeric value, the previous gauge series is deleted so a frozen value is never served alongside a fresh `last_update` timestamp.
+- **PII-conscious list and grouped queries.** List queries only expose row counts. Grouped queries require explicit `group_label` opt-in, cap series at 200 groups per query, and prune groups that vanish from newer payloads.
+- **Regional token URL derivation.** `token_url` automatically matches `us`, `eu`, `ca`, or `uk` based on `region` or `api_base_url`.
+- **No secrets in logs.** `removeURLFromError` redacts stream URLs containing subscription tokens before logging.
 
 ## Port
 
-The default port is 10060. Ports 9100 to 9999 in the
-[Prometheus port list](https://github.com/prometheus/prometheus/wiki/Default-port-allocations)
-are all taken, and 10060 was the next free number.
+The default port is 10060.

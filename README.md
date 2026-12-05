@@ -2,10 +2,10 @@
 
 [![CI](https://github.com/tdotmich/talkdesk_exporter/actions/workflows/ci.yml/badge.svg)](https://github.com/tdotmich/talkdesk_exporter/actions/workflows/ci.yml)
 
-A Prometheus exporter for [Talkdesk Live](https://docs.talkdesk.com/docs/live-api).
-It shows your real-time contact centre metrics (for example arrived contacts,
-contacts in queue, abandon rate) on a `/metrics` endpoint, so Prometheus,
-Grafana or an OpenTelemetry Collector can use them.
+A Prometheus & OpenTelemetry-ready exporter for [Talkdesk Live](https://docs.talkdesk.com/docs/live-api).
+It exposes your real-time contact centre metrics (arrived contacts, contacts in queue,
+abandon rate, grouped queue breakdowns, and monotonic counters for daily totals) on a
+`/metrics` endpoint for Prometheus, Grafana, or an OpenTelemetry Collector.
 
 Talkdesk does not supply a Prometheus exporter. This project fills that gap.
 
@@ -13,12 +13,13 @@ Talkdesk does not supply a Prometheus exporter. This project fills that gap.
 
 ## How it works
 
-The exporter subscribes to up to 16 Talkdesk Live queries. Talkdesk pushes new values
-to the exporter every 5 to 60 seconds on a Server-Sent Events stream. The exporter keeps
-the newest value of each query in memory. A Prometheus scrape reads these values and
-never calls the Talkdesk API.
+The exporter subscribes to your configured Talkdesk Live queries over Server-Sent Events
+(SSE), automatically splitting more than 16 queries across multiple subscriptions (Talkdesk's
+per-subscription limit). Talkdesk pushes new values every 5 to 60 seconds. The exporter keeps
+the newest values in memory so scrapes never call the Talkdesk API.
 
-If the stream stops, the exporter connects again by itself.
+If a stream drops or goes silent, the exporter cleans up the old subscription (best-effort)
+and reconnects automatically with exponential backoff.
 
 More detail: [docs/how-it-works.md](docs/how-it-works.md).
 
@@ -58,24 +59,41 @@ go install github.com/tdotmich/talkdesk_exporter/cmd/talkdesk_exporter@latest
 
 ```yaml
 talkdesk:
-  account_name: my-account                  # your Talkdesk account name
-  api_base_url: https://api.talkdeskapp.com # your region (table below)
-  # token_url: https://my-account.talkdeskid.com/oauth/token   # optional
-  live_queries:                             # 1 to 16 query names
+  account_name: my-account
+  region: uk # us, eu, ca or uk (auto-derives api_base_url and token_url)
+  # Or override explicitly:
+  # api_base_url: https://api.talkdeskapp.co.uk
+  # token_url: https://my-account.talkdeskid.co.uk/oauth/token
+  live_queries:
+    # Plain query name (backward-compatible)
     - total_arrived_contacts
+
+    # Structured entry: alias, params, filters, counter mode, or grouped dimension
+    - query: total_abandoned_contacts
+      alias: support_abandoned_contacts
+      type: counter # exports monotonic talkdesk_live_query_counter_total (for daily-cumulative totals only)
+      params:
+        timespan: today
+        timezone: Europe/London
+      filters:
+        - name: ring_groups
+          operator: in
+          values: ["support"]
+
+    - query: contacts_in_queue_by_ring_group
+      group_label: ring_group # opt-in allowlisted row key -> talkdesk_live_query_grouped_value
 ```
 
-| Region | `api_base_url` |
-|---|---|
-| US | `https://api.talkdeskapp.com` |
-| EU | `https://api.talkdeskapp.eu` |
-| Canada | `https://api.talkdeskappca.com` |
-| UK | `https://api.talkdeskapp.co.uk` |
+| Region | `api_base_url` | Default `token_url` |
+|---|---|---|
+| `us` | `https://api.talkdeskapp.com` | `https://<account_name>.talkdeskid.com/oauth/token` |
+| `eu` | `https://api.talkdeskapp.eu` | `https://<account_name>.talkdeskid.eu/oauth/token` |
+| `ca` | `https://api.talkdeskappca.com` | `https://<account_name>.talkdeskidca.com/oauth/token` |
+| `uk` | `https://api.talkdeskapp.co.uk` | `https://<account_name>.talkdeskid.co.uk/oauth/token` |
 
-`token_url` is optional. The default is `https://<account_name>.talkdeskid.com/oauth/token`.
-If your region uses a different token address, set it here.
+When `token_url` is omitted, it is automatically derived from `region` or `api_base_url`.
 
-Set the credentials as environment variables. Do not put them in the config file:
+Set credentials as environment variables (never put them in the YAML file):
 
 ```bash
 export TALKDESK_CLIENT_ID=...
@@ -99,92 +117,49 @@ talkdesk_exporter -config.file talkdesk_exporter.yaml
 
 | Metric | Type | Description |
 |---|---|---|
-| `talkdesk_live_query_value{query}` | gauge | Newest value of a single-number query. |
-| `talkdesk_live_query_rows{query}` | gauge | Number of rows in the newest result. For a list query (for example `live_contacts_list`) this is the number of items. |
+| `talkdesk_live_query_value{query}` | gauge | Newest value of a single-number query (cleared if Talkdesk sends `[]`, `null`, or a non-numeric value). |
+| `talkdesk_live_query_counter_total{query}` | counter | Monotonic counter for daily-cumulative queries with `type: counter` (ignores small intra-day dips, handles midnight resets; do not use on rolling-window queries). |
+| `talkdesk_live_query_grouped_value{query, group}` | gauge | Newest values for queries configured with `group_label` (capped at 200 groups per query; vanished groups are pruned). |
+| `talkdesk_live_query_rows{query}` | gauge | Number of rows in the newest result. For a list query (for example `live_contacts_list`) this is the item count. |
 | `talkdesk_live_query_last_update_timestamp_seconds{query}` | gauge | Unix time when Talkdesk calculated the result. |
-| `talkdesk_live_stream_connected` | gauge | 1 when connected to the Talkdesk stream, 0 when not. |
+| `talkdesk_live_stream_connected` | gauge | 1 when all subscription streams are connected, 0 when one or more are disconnected. |
+| `talkdesk_live_subscription_connected{subscription}` | gauge | 1 when a specific subscription batch (0, 1, ...) is connected. |
 | `talkdesk_live_stream_events_total{query}` | counter | Result events received. |
-| `talkdesk_live_stream_event_errors_total{query}` | counter | Result events the exporter could not read. |
+| `talkdesk_live_stream_event_errors_total{query}` | counter | Result events the exporter could not parse (including a misconfigured `group_label`). |
+| `talkdesk_live_stream_errors_total{subscription}` | counter | Server-side `event:error` frames received on a subscription stream. |
+| `talkdesk_live_stream_reconnects_total{subscription}` | counter | Number of SSE stream reconnect/retry attempts per subscription. |
 
-The `query` label is the query name from your config.
+The `query` label is the query `alias` (or query name when no alias is set).
 
-A single-number query (for example `total_arrived_contacts`) has a value and a row count of 1.
-A list query has only a row count. The exporter never exports the rows themselves,
-because they can contain personal data such as phone numbers.
+List queries export only their row count. The exporter never exports raw list rows, because
+they can contain personal data such as phone numbers.
 
-## Use with Prometheus
+## Use with Prometheus & OpenTelemetry
 
-Add a scrape job:
-
-```yaml
-scrape_configs:
-  - job_name: talkdesk
-    static_configs:
-      - targets: ["exporter-host:10060"]
-```
-
-Example alerts (disconnected stream, stale values) are in
-[examples/alerts.yml](examples/alerts.yml). To try the exporter and Prometheus together,
-use [examples/docker-compose.yml](examples/docker-compose.yml).
-
-## Use with OpenTelemetry
-
-Use the [Prometheus receiver](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/receiver/prometheusreceiver)
-in the OpenTelemetry Collector. It is in the `otelcol-contrib` distribution. The receiver
-scrapes the exporter, and any metrics exporter (for example OTLP) sends the data on:
-
-```yaml
-receivers:
-  prometheus:
-    config:
-      scrape_configs:
-        - job_name: talkdesk
-          static_configs:
-            - targets: ["exporter-host:10060"]
-
-exporters:
-  otlphttp:
-    endpoint: https://otlp.example.com
-
-service:
-  pipelines:
-    metrics:
-      receivers: [prometheus]
-      exporters: [otlphttp]
-```
-
-Full example: [examples/otel-collector.yaml](examples/otel-collector.yaml).
+Add a Prometheus scrape job or use the OpenTelemetry Collector's `prometheus` receiver:
+- [examples/prometheus.yml](examples/prometheus.yml)
+- [examples/alerts.yml](examples/alerts.yml)
+- [examples/otel-collector.yaml](examples/otel-collector.yaml)
+- [examples/docker-compose.yml](examples/docker-compose.yml)
 
 ## Security
 
-- The credentials come only from environment variables. The exporter never logs them,
-  the access token, or the stream URL.
-- `/metrics` contains business data. Use `-web.config.file` for TLS and basic auth,
-  or keep the port on a private network.
+- Credentials come only from environment variables. The exporter never logs them, the access
+  token, or the stream URL.
+- `/metrics` contains business data. Use `-web.config.file` for TLS and basic auth, or keep
+  the port on a private network.
+- Grouped metric extraction is strictly opt-in per query (`group_label`) and capped at 200 groups per query. **Only point `group_label` at low-cardinality, non-PII dimensions** (such as `ring_group`, `queue`, or `status`)—never at fields containing personal data such as agent names or phone numbers.
 - The Docker image is distroless and runs as a non-root user.
 
 To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
-## Limits
-
-- A list query gives only its row count, not the data in the rows.
-- Grouped queries (one number for each ring group, for example) are not split by group yet.
-  They show as a row count. If you use one, please open an issue with an example result.
-- A subscription holds no more than 16 queries (a Talkdesk limit). For more queries,
-  run a second exporter.
-- If Talkdesk cannot be reached at start-up, the exporter stops with an error.
-  Run it under systemd, Docker or Kubernetes so it restarts.
-
 ## Development
 
 ```bash
-go test ./...
+go test -race ./...
 ```
 
 The tests use fake Talkdesk servers. They do not need a Talkdesk account.
-
-Issues and pull requests are welcome. This project is maintained on a best-effort basis.
-If you need a change quickly, fork it. The license allows this.
 
 ## License
 

@@ -11,7 +11,7 @@ groups:
         expr: talkdesk_live_stream_connected == 0
         for: 5m
         annotations:
-          summary: The exporter is not connected to the Talkdesk Live stream.
+          summary: One or more Talkdesk Live subscription streams are disconnected.
 
       # Talkdesk sends each query at least every 60 seconds.
       # No update for 5 minutes means the value is stale.
@@ -20,3 +20,17 @@ groups:
         for: 2m
         annotations:
           summary: "Talkdesk Live query {{ $labels.query }} has not updated for 5 minutes."
+
+      - alert: TalkdeskEventParseErrors
+        expr: rate(talkdesk_live_stream_event_errors_total[10m]) > 0
+        for: 5m
+        annotations:
+          summary: "Talkdesk Live query {{ $labels.query }} is producing unparseable events."
+
+      # Example spike/increase alert using a daily-total query configured with `type: counter`.
+      # Gate threshold alerts on stream connectivity to avoid alerting on frozen values during outages.
+      - alert: TalkdeskAbandonedContactsSpike
+        expr: increase(talkdesk_live_query_counter_total{query="support_abandoned_contacts"}[10m]) > 20 and on() talkdesk_live_stream_connected == 1
+        for: 1m
+        annotations:
+          summary: "More than 20 abandoned contacts in the last 10 minutes."
