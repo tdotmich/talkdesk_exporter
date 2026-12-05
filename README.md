@@ -47,7 +47,7 @@ More detail: [docs/how-it-works.md](docs/how-it-works.md).
 docker run -d -p 10060:10060 -e TALKDESK_CLIENT_ID -e TALKDESK_CLIENT_SECRET -v "$PWD/talkdesk_exporter.yaml:/etc/talkdesk_exporter/talkdesk_exporter.yaml:ro" ghcr.io/tdotmich/talkdesk_exporter:latest
 ```
 
-**From source** (Go 1.27.3 or later).
+**From source** (Go 1.27.4 or later).
 
 ```bash
 go install github.com/tdotmich/talkdesk_exporter/cmd/talkdesk_exporter@latest
